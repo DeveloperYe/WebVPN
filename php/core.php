@@ -33,6 +33,23 @@ function qy_h($value): string
     return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
+function qy_cors_origin(): ?string
+{
+    $origin = (string)($_SERVER['HTTP_ORIGIN'] ?? '');
+    if ($origin === '') {
+        return null;
+    }
+    $parts = parse_url($origin);
+    if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'https') {
+        return null;
+    }
+    $host = strtolower(rtrim((string)($parts['host'] ?? ''), '.'));
+    if ($host === QY_BASE_HOST || str_ends_with($host, '.' . QY_BASE_HOST)) {
+        return 'https://' . $host;
+    }
+    return null;
+}
+
 function qy_ensure_data_dir(): void
 {
     if (!is_dir(QY_DATA_DIR)) {
@@ -63,6 +80,13 @@ function qy_boot(): void
 
     header_remove('X-Powered-By');
     header('X-Robots-Tag: noindex, nofollow');
+    $corsOrigin = qy_cors_origin();
+    if ($corsOrigin !== null) {
+        header('Access-Control-Allow-Origin: ' . $corsOrigin);
+        header('Access-Control-Allow-Credentials: true');
+        header('Access-Control-Expose-Headers: Content-Range, Content-Length, Content-Disposition, Accept-Ranges');
+        header('Vary: Origin');
+    }
 
     if (session_status() !== PHP_SESSION_ACTIVE) {
         ini_set('session.save_path', QY_DATA_DIR . '/sess');
@@ -285,6 +309,11 @@ function qy_parse_subdomain_host(string $host): ?array
     $label = substr($host, 0, -strlen($suffix));
     if ($label === '' || strpos($label, '.') !== false) {
         return null;
+    }
+    if (preg_match('/^([a-z2-7]+)-([0-9]+)$/', $label, $labelMatch)) {
+        // Optional numeric suffix: several distinct origins (separate TCP
+        // connections) can represent the same target for parallel downloads.
+        $label = $labelMatch[1];
     }
     $decoded = qy_b32_decode($label);
     if ($decoded === null || $decoded === '') {
@@ -535,6 +564,34 @@ function qy_js_hook(string $base): string
       window.open = function(u){
         try { if (typeof u === 'string') u = toP(u); } catch(e) {}
         return ow.call(window, u);
+      };
+    }
+    if (window.EventSource) {
+      var OE = window.EventSource;
+      var ESW = function(u, o){
+        try { if (typeof u === 'string') u = toP(u); } catch(e) {}
+        return new OE(u, o);
+      };
+      ESW.prototype = OE.prototype;
+      ['CONNECTING', 'OPEN', 'CLOSED'].forEach(function(k){
+        try { ESW[k] = OE[k]; } catch(e) {}
+      });
+      window.EventSource = ESW;
+    }
+    if (window.Worker) {
+      var OWk = window.Worker;
+      var WkW = function(u, o){
+        try { if (typeof u === 'string') u = toP(u); } catch(e) {}
+        return new OWk(u, o);
+      };
+      WkW.prototype = OWk.prototype;
+      window.Worker = WkW;
+    }
+    if (navigator.sendBeacon) {
+      var osb = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function(u, d){
+        try { if (typeof u === 'string') u = toP(u); } catch(e) {}
+        return osb(u, d);
       };
     }
   } catch(e) {}
@@ -891,6 +948,10 @@ function qy_direct_redirect_target(string $raw): ?string
         return null;
     }
     $url = (string)$valid['url'];
+    $path = strtolower((string)(parse_url($url, PHP_URL_PATH) ?? ''));
+    if (preg_match('~\.(?:zip|7z|rar|tar|tgz|gz|xz|bz2|zst|iso|img|exe|msi|dmg|pkg|apk|deb|rpm)$~', $path)) {
+        $url = qy_append_query($url, ['__qy_dl' => '1']);
+    }
     $dest = qy_subdomain_url($url);
     if ($dest === $url) {
         // Token did not fit in a DNS label (or was already on our own host).

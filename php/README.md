@@ -3,8 +3,7 @@
 This directory is an experimental PHP implementation inspired by the upstream
 WebVPN design (encode the target origin in a subdomain, keep path/query intact).
 It is not feature-parity with the Node/Rust upstream; in particular it is a
-plain HTTP(S) reverse proxy and does not implement WebSocket/SSE/Worker/AST
-rewriting.
+HTTP(S) reverse proxy and does not implement WebSocket or full AST rewriting.
 
 The original project is `Stardust1001/WebVPN` (MIT). This fork keeps the
 upstream licence and copyright notices.
@@ -47,6 +46,26 @@ After login these redirect (`302/303`) to the encoded subdomain URL. The path
 form is handled by `go.php` (the main-host nginx rule) and `index.php` handles
 `?url=`, `?u=` and the raw query form. If not logged in, the destination is
 kept in the session and the browser continues there after login.
+
+## Parallel downloads (Range)
+
+Direct links whose URL path ends in `.zip`, `.7z`, `.rar`, `.tar`, `.gz`,
+`.xz`, `.bz2`, `.zst`, `.iso`, `.exe`, `.msi`, `.dmg`, `.pkg`, `.apk`,
+`.deb`, `.rpm` get `__qy_dl=1` appended and open a download-manager page.
+
+- It uses the File System Access API (`showSaveFilePicker`, Chrome/Edge only)
+  and N concurrent `fetch`es with `X-Qy-Range: bytes=start-end`.
+- The server forwards a single Range request (`X-Qy-Range` or standard Range),
+  follows redirects internally, returns 206 with `Content-Range`, and adds CORS
+  headers/OPTIONS handling for origins under `BASE_HOST`.
+- Each worker uses a separate origin label (`<token>-0`, `<token>-1`, ...) to
+  try to get separate connections. Chrome may still coalesce HTTP/2 connections
+  for wildcard-cert domains on the same IP, so the speedup is not guaranteed.
+- The page also has a "直接单连接下载" link to the same URL without the marker.
+
+SSE (`text/event-stream`) is also streamed directly because it is not a
+transformable MIME type. The in-page hook now also wraps `Worker`, `EventSource`
+and `navigator.sendBeacon` URLs; `ServiceWorker` registration is not rewritten.
 
 ## Requirements
 
@@ -97,9 +116,10 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 
 ## Limitations
 
-- No WebSocket, SSE, Web Worker or Service Worker support.
-- Dynamic JS usage of absolute URLs may still escape the proxy; the injected
-  hook covers links, fetch/XHR and window.open but cannot rewrite every script.
+- No WebSocket support (PHP-FPM cannot carry an upgraded bidirectional stream).
+- No Service Worker-specific rewriting and no full AST/scope rewriting. Dynamic
+  JS usage of absolute URLs may still escape the proxy; the hook covers links,
+  fetch/XHR, window.open, Worker, EventSource and sendBeacon.
 - Some sites block the datacenter IP (Google search CAPTCHA, Wikimedia 429).
 - Host token label must be <= 63 chars (origin hostname roughly <= 38 bytes).
 - No caching; no upstream plugins/media downloader.
@@ -117,3 +137,9 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 - GitHub Ghidra release zip (569,712,708 bytes) now starts streaming as 200
   `application/octet-stream` with `Content-Disposition: attachment` instead of
   returning the old 413 cap error.
+- Range 0-0 through the range-follow path -> 206 with
+  `Content-Range: bytes 0-0/569712708` and CORS headers for a sibling subdomain.
+- Wikimedia recentchange SSE endpoint streamed as `text/event-stream` (237 KB
+  in an 8 second test).
+- 4 parallel range fetches from Chrome all returned 206; wildcard/HTTP2
+  connection coalescing means end-to-end aggregation is not yet proven.

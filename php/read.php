@@ -2,9 +2,21 @@
 declare(strict_types=1);
 require __DIR__ . '/core.php';
 
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+if ($method === 'OPTIONS') {
+    if (qy_cors_origin() === null) {
+        http_response_code(403);
+        exit;
+    }
+    header('Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS');
+    header('Access-Control-Allow-Headers: Range, X-Qy-Range, Content-Type');
+    header('Access-Control-Max-Age: 600');
+    http_response_code(204);
+    exit;
+}
+
 qy_require_login();
 
-$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 if (!in_array($method, ['GET', 'POST', 'HEAD'], true)) {
     qy_fail(405, '不支持这种请求。');
 }
@@ -45,11 +57,33 @@ if ($target === null) {
     qy_fail(400, '这个地址无法打开。');
 }
 
+if (isset($_GET['__qy_dl']) && $method === 'GET') {
+    qy_touch_session();
+    session_write_close();
+    qy_downloader_page((string)$target['host']);
+    exit;
+}
+
 qy_touch_session();
 session_write_close();
 @set_time_limit(0);
 
 $result = qy_fetch($target, $method);
+$rangeHeader = trim((string)($_SERVER['HTTP_X_QY_RANGE'] ?? ''));
+if ($rangeHeader === '') {
+    $rangeHeader = trim((string)($_SERVER['HTTP_RANGE'] ?? ''));
+}
+$isRange = $rangeHeader !== '' && preg_match('/^bytes=\d*-\d*$/', $rangeHeader);
+$hops = 0;
+while ($isRange && $result['error'] === null && !empty($result['redirect']) && $hops < 5) {
+    $next = qy_validate_target((string)$result['redirect']);
+    if ($next === null) {
+        qy_fail(502, '跳转地址无法访问。');
+    }
+    $target = $next;
+    $result = qy_fetch($target, $method);
+    $hops++;
+}
 if (!empty($result['streamed'])) {
     exit;
 }
@@ -175,6 +209,13 @@ function qy_fetch(array $target, string $method): array
     $language = (string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '');
     if ($language !== '') {
         $requestHeaders[] = 'Accept-Language: ' . str_replace(["\r", "\n"], '', $language);
+    }
+    $rangeHeader = trim((string)($_SERVER['HTTP_X_QY_RANGE'] ?? ''));
+    if ($rangeHeader === '') {
+        $rangeHeader = trim((string)($_SERVER['HTTP_RANGE'] ?? ''));
+    }
+    if ($rangeHeader !== '' && preg_match('/^bytes=\d*-\d*$/', $rangeHeader)) {
+        $requestHeaders[] = 'Range: ' . $rangeHeader;
     }
     $requestHeaders[] = 'Expect:';
 
@@ -313,6 +354,8 @@ function qy_headers_meta(array $lines): array
         'content_length' => null,
         'content_disposition' => '',
         'content_encoding' => '',
+        'content_range' => '',
+        'accept_ranges' => '',
     ];
     foreach ($lines as $line) {
         if ($line === '') {
@@ -340,6 +383,10 @@ function qy_headers_meta(array $lines): array
             $meta['content_disposition'] = $value;
         } elseif ($name === 'content-encoding') {
             $meta['content_encoding'] = $value;
+        } elseif ($name === 'content-range') {
+            $meta['content_range'] = $value;
+        } elseif ($name === 'accept-ranges') {
+            $meta['accept_ranges'] = $value;
         }
     }
     return $meta;
@@ -383,8 +430,206 @@ function qy_stream_send_headers(array $meta): void
     if ($disposition !== '') {
         header('Content-Disposition: ' . $disposition);
     }
+    $contentRange = str_replace(["\r", "\n"], '', (string)($meta['content_range'] ?? ''));
+    if ($contentRange !== '') {
+        header('Content-Range: ' . $contentRange);
+    }
+    $acceptRanges = str_replace(["\r", "\n"], '', (string)($meta['accept_ranges'] ?? ''));
+    if ($acceptRanges !== '') {
+        header('Accept-Ranges: ' . $acceptRanges);
+    }
     header('Cache-Control: private, no-store');
     header('X-Accel-Buffering: no');
+}
+
+function qy_downloader_page(string $targetHost): void
+{
+    header('Content-Type: text/html; charset=utf-8');
+    http_response_code(200);
+    qy_page_top('并发下载');
+    $hostSafe = qy_h($targetHost);
+    ?>
+<style>
+.dlwrap{max-width:760px;margin:8vh auto 0;padding:0 22px 60px}
+.dlcard{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:26px 28px;box-shadow:0 12px 40px rgba(28,50,37,.06)}
+.dlkicker{margin:0 0 4px;color:var(--muted);font-size:12px;letter-spacing:.12em}
+.dlcard h1{margin:0 0 10px;font-size:26px}
+.dltarget{margin:0 0 14px;color:var(--muted);font-size:13px;word-break:break-all}
+.dlnote{margin:0 0 20px;color:var(--muted);font-size:13px}
+.dlrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.dlrow select{padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:#fcfdfb;color:var(--ink);font:inherit}
+.dlcard progress{width:100%;height:12px;accent-color:var(--accent);margin:0 0 10px}
+.dlstat{min-height:24px;margin:0 0 12px;font-variant-numeric:tabular-nums;color:var(--ink);font-size:14px}
+.dlfallback{margin:0;color:var(--muted);font-size:13px}
+</style>
+<header class="bar">
+    <a class="mark" href="https://<?= qy_h(QY_BASE_HOST) ?>/">轻页</a>
+</header>
+<main class="dlwrap">
+    <section class="dlcard">
+        <p class="dlkicker">轻页下载</p>
+        <h1>多连接下载</h1>
+        <p class="dltarget">目标：<code><?= $hostSafe ?></code></p>
+        <p class="dlnote">用多个 Range 请求并行下载同一个文件，再写入本地文件。支持 Chrome / Edge 的文件系统接口；其他浏览器请直接下载。</p>
+        <div class="dlrow">
+            <label for="workers">并发连接</label>
+            <select id="workers">
+                <option value="2">2</option>
+                <option value="4" selected>4</option>
+                <option value="6">6</option>
+                <option value="8">8</option>
+            </select>
+            <button id="start" class="btn" type="button">选择保存位置并开始</button>
+        </div>
+        <progress id="bar" value="0" max="100"></progress>
+        <p id="stat" class="dlstat">等待开始</p>
+        <p class="dlfallback"><a id="single" href="#">直接单连接下载</a></p>
+    </section>
+</main>
+<script>
+(function(){
+  var clean = new URL(location.href);
+  clean.searchParams.delete('__qy_dl');
+  var url = clean.href;
+  var single = document.getElementById('single');
+  if (single) single.href = url;
+  var startBtn = document.getElementById('start');
+  var stat = document.getElementById('stat');
+  var bar = document.getElementById('bar');
+  var workersSel = document.getElementById('workers');
+  var picker = window.showSaveFilePicker ? window.showSaveFilePicker.bind(window) : null;
+  var hostParts = location.hostname.split('.');
+  var tokenLabel = hostParts.shift() || '';
+  var baseSuffix = hostParts.join('.');
+  function rangeUrl(idx) {
+    var u = new URL(clean.href);
+    u.hostname = tokenLabel + '-' + idx + '.' + baseSuffix;
+    return u.href;
+  }
+
+  function fmt(n) {
+    if (!isFinite(n)) return '?';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+  function guessName() {
+    try {
+      var p = decodeURIComponent(clean.pathname.split('/').filter(Boolean).pop() || 'download.bin');
+      p = p.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 180);
+      return p || 'download.bin';
+    } catch (e) { return 'download.bin'; }
+  }
+  async function getMeta() {
+    var res = await fetch(url, {
+      headers: {'X-Qy-Range': 'bytes=0-0'},
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    if (res.status !== 206) {
+      try { if (res.body) res.body.cancel(); } catch (e) {}
+      throw new Error('分段请求得到 HTTP ' + res.status);
+    }
+    var cr = res.headers.get('Content-Range') || '';
+    var m = cr.match(/^bytes 0-0\/(\d+)$/);
+    try { if (res.body) res.body.cancel(); } catch (e) {}
+    if (!m) throw new Error('没有拿到文件大小: ' + cr);
+    return Number(m[1]);
+  }
+  function setStat(text) { stat.textContent = text; }
+
+  startBtn.addEventListener('click', async function(){
+    if (!picker) {
+      setStat('当前浏览器不支持文件系统接口，请用“直接单连接下载”。');
+      return;
+    }
+    var handle;
+    try {
+      handle = await picker({suggestedName: guessName()});
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      setStat('选择保存位置失败：' + ((e && e.message) || e));
+      return;
+    }
+    startBtn.disabled = true;
+    var writable = null;
+    var aborter = new AbortController();
+    try {
+      setStat('正在确认文件大小…');
+      var total = await getMeta();
+      if (!Number.isFinite(total) || total <= 0) throw new Error('文件大小无效');
+      var n = parseInt(workersSel.value, 10) || 4;
+      var chunkSize = 4 * 1024 * 1024;
+      var next = 0, got = 0, t0 = performance.now(), lastPaint = 0;
+      writable = await handle.createWritable();
+      bar.max = total;
+      bar.value = 0;
+      function paint(force) {
+        var now = performance.now();
+        if (!force && now - lastPaint < 250) return;
+        lastPaint = now;
+        bar.value = got;
+        var sec = Math.max(0.001, (now - t0) / 1000);
+        var speed = got / sec;
+        var pct = (got / total * 100).toFixed(1);
+        var eta = speed > 0 ? (total - got) / speed : Infinity;
+        setStat(fmt(got) + ' / ' + fmt(total) + ' · ' + pct + '% · ' + fmt(speed) + '/s · 剩余 ' + (isFinite(eta) ? Math.ceil(eta) + ' 秒' : '…'));
+      }
+      async function worker(idx) {
+        while (true) {
+          var s = next; next += chunkSize;
+          if (s >= total) return;
+          var e = Math.min(total - 1, s + chunkSize - 1);
+          var res = await fetch(rangeUrl(idx), {
+            headers: {'X-Qy-Range': 'bytes=' + s + '-' + e},
+            credentials: 'include',
+            cache: 'no-store',
+            signal: aborter.signal
+          });
+          if (res.status !== 206) {
+            try { if (res.body) res.body.cancel(); } catch (x) {}
+            throw new Error('HTTP ' + res.status + '（Range ' + s + '-' + e + '）');
+          }
+          var cr = res.headers.get('Content-Range') || '';
+          if (cr !== 'bytes ' + s + '-' + e + '/' + total) {
+            throw new Error('Content-Range 不对: ' + cr);
+          }
+          var reader = res.body.getReader();
+          var buf = new Uint8Array(e - s + 1), off = 0;
+          while (true) {
+            var r = await reader.read();
+            if (r.done) break;
+            if (off + r.value.length > buf.length) throw new Error('服务端返回的数据超过请求范围');
+            buf.set(r.value, off);
+            off += r.value.length;
+            got += r.value.length;
+            paint(false);
+          }
+          if (off !== buf.length) throw new Error('数据不完整: ' + off + '/' + buf.length);
+          await writable.write({type: 'write', data: buf, position: s});
+        }
+      }
+      setStat('开始下载，' + n + ' 个连接…');
+      await Promise.all(Array.from({length: n}, function(_, i) { return worker(i); }));
+      await writable.truncate(total);
+      await writable.close();
+      writable = null;
+      got = total;
+      paint(true);
+      setStat('完成：' + fmt(got) + ' 已保存到本地文件。');
+    } catch (err) {
+      try { aborter.abort(); } catch (e) {}
+      try { if (writable) await writable.abort(); } catch (e) {}
+      startBtn.disabled = false;
+      setStat('失败：' + ((err && err.message) || err));
+    }
+  });
+})();
+</script>
+    <?php
+    qy_page_bottom();
+    exit;
 }
 
 function qy_cookie_file(): string
