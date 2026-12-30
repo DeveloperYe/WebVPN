@@ -54,7 +54,7 @@ Direct links whose URL path ends in `.zip`, `.7z`, `.rar`, `.tar`, `.gz`,
 `.deb`, `.rpm` get `__qy_dl=1` appended and open a download-manager page.
 
 - It uses the File System Access API (`showSaveFilePicker`, Chrome/Edge only)
-  and N concurrent `fetch`es with `X-Qy-Range: bytes=start-end`.
+  and N concurrent `fetch`es with `X-Qy-Range: bytes=start-end` (UI default: 8).
 - The server forwards a single Range request (`X-Qy-Range` or standard Range),
   follows redirects internally, returns 206 with `Content-Range`, and adds CORS
   headers/OPTIONS handling for origins under `BASE_HOST`.

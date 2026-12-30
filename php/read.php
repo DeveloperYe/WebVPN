@@ -479,9 +479,9 @@ function qy_downloader_page(string $targetHost): void
             <label for="workers">并发连接</label>
             <select id="workers">
                 <option value="2">2</option>
-                <option value="4" selected>4</option>
+                <option value="4">4</option>
                 <option value="6">6</option>
-                <option value="8">8</option>
+                <option value="8" selected>8</option>
             </select>
             <button id="start" class="btn" type="button">选择保存位置并开始</button>
         </div>
@@ -603,7 +603,7 @@ function qy_downloader_page(string $targetHost): void
       setStat('正在确认文件大小…');
       var total = await getMeta();
       if (!Number.isFinite(total) || total <= 0) throw new Error('文件大小无效');
-      var n = parseInt(workersSel.value, 10) || 4;
+      var n = parseInt(workersSel.value, 10) || 8;
       var chunkSize = Math.min(4 * 1024 * 1024, Math.max(32768, Math.ceil(total / (n * 4))));
       var next = 0, got = 0, t0 = performance.now(), lastPaint = 0;
       writable = await handle.createWritable();
