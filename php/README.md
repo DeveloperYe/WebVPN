@@ -141,5 +141,7 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   `Content-Range: bytes 0-0/569712708` and CORS headers for a sibling subdomain.
 - Wikimedia recentchange SSE endpoint streamed as `text/event-stream` (237 KB
   in an 8 second test).
-- 4 parallel range fetches from Chrome all returned 206; wildcard/HTTP2
-  connection coalescing means end-to-end aggregation is not yet proven.
+- Chrome downloader fetch path, 4 rounds alternating 4 vs 8 concurrency
+  (128 KiB per worker, variant subdomains, all 206): 4 workers mean ~42 KiB/s,
+  8 workers mean ~72 KiB/s (~1.7x; medians 43 vs 61 KiB/s). Variance was high
+  (8 workers 51-114 KiB/s); 8 was consistently faster but not linear.
