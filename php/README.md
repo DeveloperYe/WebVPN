@@ -76,6 +76,25 @@ transformable MIME type. The in-page hook now also wraps `Worker`, `EventSource`
 and `navigator.sendBeacon` URLs, and maps `ServiceWorkerContainer.register()`
 URLs through `toP`. No custom service-worker interception is installed.
 
+## WebSocket bridge (SSE + POST)
+
+`window.WebSocket` is replaced with a polyfill that bridges a native page
+WebSocket through PHP-FPM. It uses two authenticated same-origin endpoints on
+the encoded subdomain:
+
+- `GET /.qy_ws_sse?id=...&url=wss://...&protocols=...` — long-lived SSE stream;
+  the server keeps a TCP/TLS WebSocket connection to the target and forwards
+  text/binary/close events.
+- `POST /.qy_ws_send?id=...` — appends a client message to a JSONL queue file
+  in `/tmp`; the SSE worker drains it and writes masked client frames.
+
+The polyfill supports `new WebSocket(url, protocols)`, `onopen/onmessage/onerror/onclose`,
+`addEventListener`, text and binary messages, `binaryType`, `protocol`, `send()`
+and `close()`. It does not implement native 101 Switching Protocols; Nginx
+rejected `proxy_pass`/`include` in the panel's rewrite field, so this is an
+HTTP-fallback bridge. Worker-scope WebSockets are not covered unless a Worker
+uses the same polyfill.
+
 ## Requirements
 
 - PHP 8.1+ with curl, dom, mbstring, openssl, session (tested on PHP 8.2.4).
@@ -125,7 +144,8 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 
 ## Limitations
 
-- No WebSocket support (PHP-FPM cannot carry an upgraded bidirectional stream).
+- Native 101 WebSocket is still unavailable (the Nginx panel rejects
+  proxy_pass/include); page `window.WebSocket` works through the SSE+POST bridge.
 - No full AST/scope rewriting. Dynamic JS usage of absolute URLs may still
   escape the proxy; the hook covers links, fetch/XHR, window.open, Worker,
   EventSource, sendBeacon and serviceWorker.register.
@@ -159,3 +179,7 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   ranges covered 0..871767 with 0 gaps/0 overlap, truncate/close called, first
   bytes matched Mach-O magic. 4 iframe workers measured ~181 KiB/s in one
   128 KiB/worker test, versus 30–52 KiB/s from direct parent fetch.
+- WebSocket SSE bridge connected to `wss://echo.websocket.org/`: received the
+  server greeting, echoed `hello-qy` text and binary `[1,2,255,0,65]`, and
+  delivered `close:1000` (wasClean). In Chrome the polyfill returned
+  `QyWebSocket`, received greeting + `hello-js`, and saw readyState 3 after close.

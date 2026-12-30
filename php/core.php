@@ -603,6 +603,169 @@ function qy_js_hook(string $base): string
         };
       } catch(e) {}
     }
+    if (window.WebSocket) {
+      function qyB64(bytes) {
+        var s = '';
+        for (var i = 0; i < bytes.length; i += 0x8000) {
+          s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(s);
+      }
+      function qyUnB64(s) {
+        var raw = atob(s || '');
+        var out = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+        return out;
+      }
+      function qyCloseEvent(code, reason, clean) {
+        try {
+          return new CloseEvent('close', {code: code, reason: reason || '', wasClean: !!clean});
+        } catch(e) {
+          return new Event('close');
+        }
+      }
+      class QyWebSocket extends EventTarget {
+        constructor(url, protocols) {
+          super();
+          this.CONNECTING = 0; this.OPEN = 1; this.CLOSING = 2; this.CLOSED = 3;
+          this.readyState = 0;
+          this.binaryType = 'blob';
+          this.protocol = '';
+          this.extensions = '';
+          this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+          this._sendChain = Promise.resolve();
+          this._protocols = [];
+          if (protocols !== undefined) {
+            var plist = Array.isArray(protocols) ? protocols.slice() : [protocols];
+            for (var pi = 0; pi < plist.length; pi++) {
+              if (typeof plist[pi] !== 'string' || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(plist[pi]) || plist.indexOf(plist[pi]) !== pi) {
+                throw new DOMException('Invalid subprotocol', 'SyntaxError');
+              }
+            }
+            this._protocols = plist;
+          }
+          var a;
+          try { a = new URL(url, BASE); } catch(e) { throw new DOMException('Invalid URL', 'SyntaxError'); }
+          if (a.protocol === 'http:') a = new URL(a.href.replace(/^http:/, 'ws:'));
+          else if (a.protocol === 'https:') a = new URL(a.href.replace(/^https:/, 'wss:'));
+          if (a.protocol !== 'ws:' && a.protocol !== 'wss:') throw new DOMException('Invalid URL', 'SyntaxError');
+          this.url = a.href;
+          var rb = new Uint8Array(16);
+          crypto.getRandomValues(rb);
+          var id = '';
+          for (var bi = 0; bi < rb.length; bi++) id += ('0' + rb[bi].toString(16)).slice(-2);
+          this._id = id;
+          var sse = new URL('/.qy_ws_sse', location.origin);
+          sse.searchParams.set('id', id);
+          sse.searchParams.set('url', a.href);
+          if (this._protocols.length) sse.searchParams.set('protocols', JSON.stringify(this._protocols));
+          var es;
+          try {
+            es = new window.EventSource(sse.href);
+          } catch(e) {
+            this.readyState = 3;
+            throw e;
+          }
+          this._es = es;
+          var self = this;
+          es.addEventListener('qyopen', function(e){
+            try {
+              var d = JSON.parse(e.data || '{}');
+              self.protocol = d.protocol || '';
+              self.readyState = 1;
+              self._emit('open', new Event('open'));
+            } catch(err) { self._fail(); }
+          });
+          es.addEventListener('qymessage', function(e){
+            try {
+              var d = JSON.parse(e.data || '{}');
+              var bytes = qyUnB64(d.b64 || '');
+              var payload;
+              if (d.type === 'text') payload = new TextDecoder().decode(bytes);
+              else if (self.binaryType === 'arraybuffer') payload = bytes.buffer;
+              else payload = new Blob([bytes]);
+              self._emit('message', new MessageEvent('message', {data: payload}));
+            } catch(err) { self._fail(); }
+          });
+          es.addEventListener('qyclose', function(e){
+            try {
+              var d = JSON.parse(e.data || '{}');
+              self._finish(d.code || 1000, d.reason || '', true);
+            } catch(err) { self._finish(1006, '', false); }
+          });
+          es.addEventListener('qyerror', function(e){
+            self._fail();
+          });
+          es.addEventListener('error', function(){
+            if (self.readyState !== 3) self._fail();
+          });
+        }
+        _emit(type, ev) {
+          try { this.dispatchEvent(ev); } catch(e) {}
+          var h = this['on' + type];
+          if (typeof h === 'function') {
+            try { h.call(this, ev); } catch(e) {}
+          }
+        }
+        _finish(code, reason, clean) {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          try { this._es.close(); } catch(e) {}
+          this._emit('close', qyCloseEvent(code, reason, clean));
+        }
+        _fail() {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          try { this._es.close(); } catch(e) {}
+          this._emit('error', new Event('error'));
+          this._emit('close', qyCloseEvent(1006, '', false));
+        }
+        send(data) {
+          if (this.readyState !== 1) throw new DOMException('WebSocket is not open', 'InvalidStateError');
+          var self = this;
+          this._sendChain = this._sendChain.then(async function(){
+            var type = 'text', bytes;
+            if (typeof data === 'string') {
+              bytes = new TextEncoder().encode(data);
+            } else if (data instanceof Blob) {
+              type = 'binary';
+              bytes = new Uint8Array(await data.arrayBuffer());
+            } else if (data instanceof ArrayBuffer) {
+              type = 'binary';
+              bytes = new Uint8Array(data);
+            } else if (ArrayBuffer.isView(data)) {
+              type = 'binary';
+              bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            } else {
+              bytes = new TextEncoder().encode(String(data));
+            }
+            await of('/.qy_ws_send?id=' + encodeURIComponent(self._id), {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({type: type, b64: qyB64(bytes)})
+            });
+          }).catch(function(){});
+        }
+        close(code, reason) {
+          if (this.readyState === 2 || this.readyState === 3) return;
+          this.readyState = 2;
+          var self = this;
+          var c = code === undefined ? 1000 : code;
+          var r = reason === undefined ? '' : String(reason);
+          this._sendChain = this._sendChain.then(function(){
+            return of('/.qy_ws_send?id=' + encodeURIComponent(self._id), {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({type: 'close', code: c, reason: r})
+            });
+          }).catch(function(){});
+        }
+      }
+      ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function(k, i){
+        try { QyWebSocket[k] = i; QyWebSocket.prototype[k] = i; } catch(e) {}
+      });
+      window.WebSocket = QyWebSocket;
+    }
   } catch(e) {}
 })();
 JS;

@@ -33,8 +33,18 @@ if ($isSubdomain) {
     if ($requestUri === '' || $requestUri[0] !== '/') {
         qy_fail(400, '链接无效。');
     }
-    if (strtok($requestUri, '?') === '/.qy_worker') {
+    $subPath = strtok($requestUri, '?');
+    if ($subPath === '/.qy_worker') {
         qy_worker_page();
+        exit;
+    }
+    if ($subPath === '/.qy_ws_sse' || $subPath === '/.qy_ws_send') {
+        require __DIR__ . '/wsgate.php';
+        if ($subPath === '/.qy_ws_sse') {
+            qy_ws_sse();
+        } else {
+            qy_ws_send();
+        }
         exit;
     }
     $decoded = $origin['scheme'] . '://' . $origin['host'] . $requestUri;
