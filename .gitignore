@@ -12,3 +12,5 @@ rust/vendor/
 rust/wasm/target/
 rust/*.log
 articles/
+php/config.php
+php/config.local.php

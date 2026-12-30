@@ -1,0 +1,97 @@
+# PHP port (experimental)
+
+This directory is an experimental PHP implementation inspired by the upstream
+WebVPN design (encode the target origin in a subdomain, keep path/query intact).
+It is not feature-parity with the Node/Rust upstream; in particular it is a
+plain HTTP(S) reverse proxy and does not implement WebSocket/SSE/Worker/AST
+rewriting.
+
+The original project is `Stardust1001/WebVPN` (MIT). This fork keeps the
+upstream licence and copyright notices.
+
+## How it works
+
+- `BASE_HOST` (set as `base_host` in `config.php`) is the portal host.
+- A target origin is encoded into one DNS label:
+
+  ```
+  https://www.google.com/search?q=x
+    -> https://<base32("s|www.google.com")>.<BASE_HOST>/search?q=x
+  ```
+
+  `s|` means HTTPS, `h|` means HTTP. The token is lowercase RFC4648 base32.
+  Browser-relative URLs naturally stay on the same encoded subdomain.
+- Nginx must rewrite unknown paths on `*.BASE_HOST` to `/read.php` (so that
+  relative URLs and JS-generated paths hit the PHP proxy). The path `/read.php`
+  itself is excluded to avoid a rewrite loop — it is the front controller.
+- `read.php` reads the token from the Host header, validates the decoded origin
+  with the same SSRF checks as the query-param mode, fetches the target and
+  rewrites HTML/CSS links to encoded subdomains.
+- A small in-page script (injected by `qy_rewrite_html`) intercepts
+  fetch/XHR/window.open and clicks that were not rewritten by the server.
+- The old `read.php?_p=<base64url>` mode is kept for backward compatibility and
+  for the main portal; links inside fetched pages now use the subdomain form.
+
+## Requirements
+
+- PHP 8.1+ with curl, dom, mbstring, openssl, session (tested on PHP 8.2.4).
+- Wildcard DNS `*.BASE_HOST -> server IP`.
+- A TLS certificate covering `BASE_HOST` and `*.BASE_HOST` (wildcard needs
+  DNS-01, e.g. certbot + Cloudflare DNS plugin).
+- Nginx site rewrite (copy/adapt `rewrite.conf`):
+
+  ```nginx
+  if ($host ~* "\.page\.yhl\.kdns\.fr$") {
+      rewrite ^/(?!read\.php$).*$ /read.php last;
+  }
+  ```
+
+  (The rewrite runs before PHP and keeps the original `REQUEST_URI`.)
+
+## Install
+
+1. Copy `config.example.php` to `config.php`.
+2. Put the hash from `php tools/hash-password.php 'your-password'` into the
+   `password` field. Set `base_host` to your portal host.
+3. Upload `core.php`, `read.php`, `index.php`, `logout.php`, `robots.txt` and
+   `config.php` to the site root.
+4. Apply `rewrite.conf` in the panel (or insert it in the server block).
+5. Log in at `https://BASE_HOST/`, then open links; subdomain URLs are generated
+   by the portal.
+
+Never commit `config.php` or any session/cookie data. Data is stored under a
+random directory in `/tmp` (sessions, cookie store, login throttle).
+
+## Security behaviour (current)
+
+- Single-user password login, PBKDF2-SHA256 310000 rounds.
+- Session cookie is `.BASE_HOST` scoped, HttpOnly/Secure/SameSite=Lax, 30 days,
+  and bound to the browser User-Agent.
+- Limits failed logins: 8 per IP per 15 minutes.
+- Only HTTP/HTTPS on ports 80/443; IPv4 public addresses only. Loopback, private,
+  link-local, CGNAT and self addresses are rejected; DNS results are validated
+  and pinned for the cURL request.
+- HTML/CSS is rewritten server-side; HTML meta CSP is removed; integrity/ping
+  attributes are stripped.
+- 8 MiB response cap, 30 s request timeout.
+- Chinese decoding is handled with mbstring; response charset is normalised.
+
+## Limitations
+
+- No WebSocket, SSE, Web Worker or Service Worker support.
+- Dynamic JS usage of absolute URLs may still escape the proxy; the injected
+  hook covers links, fetch/XHR and window.open but cannot rewrite every script.
+- Some sites block the datacenter IP (Google search CAPTCHA, Wikimedia 429).
+- Host token label must be <= 63 chars (origin hostname roughly <= 38 bytes).
+- No caching; no upstream plugins/media downloader.
+
+## Tested (2026-12-30)
+
+- `https://on6ho53xfztw633hnrss4y3pnu.page.yhl.kdns.fr/` (www.google.com):
+  homepage 200, page links are encoded subdomain URLs; the "图片" link opens
+  `/imghp?hl=zh-CN`.
+- Search via portal -> Yahoo Search subdomain -> 200.
+- GitHub / YouTube / example.com via gateway -> 200.
+- SSRF tokens for 127.0.0.1, 169.254.169.254, 10.0.0.1, server IP -> 400.
+- Unauthenticated subdomain -> 302 to `https://BASE_HOST/`.
+- Logout clears `.BASE_HOST` cookie; subsequent subdomain -> 302.
