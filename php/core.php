@@ -532,7 +532,12 @@ function qy_js_hook(string $base): string
     document.addEventListener('click', function(e){
       var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
       if (!el) return;
-      if (el.id === 'qy-home') { e.stopImmediatePropagation(); return; }
+      if (el.id === 'qy-home') {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        location.href = 'https://' + HOSTBASE + '/';
+        return;
+      }
       var h = el.getAttribute('href');
       if (!h || h.charAt(0) === '#' || /^(javascript|mailto|tel|data|blob):/i.test(h)) return;
       var hu = null;
@@ -772,6 +777,113 @@ JS;
     return str_replace(['__BASE__', '__HOSTBASE__'], [(string)$baseJson, (string)$hostJson], $template);
 }
 
+function qy_ast_rewrite(string $code, string $sourceType = 'script'): string
+{
+    static $disabled = false;
+    if ($disabled || $code === '' || strlen($code) > 4194304) {
+        return $code;
+    }
+    if (!preg_match('/\b(?:this|eval|location|window|self|globalThis|document|parent|top)\b/', $code)) {
+        return $code;
+    }
+    $cacheDir = QY_DATA_DIR . '/ast';
+    $cacheFile = $cacheDir . '/' . hash('sha256', $sourceType . "\0" . $code) . '.js';
+    if (is_file($cacheFile)) {
+        $cached = @file_get_contents($cacheFile);
+        if (is_string($cached)) {
+            return $cached;
+        }
+    }
+    if (!function_exists('proc_open')) {
+        return $code;
+    }
+    $payload = json_encode(['code' => $code, 'sourceType' => $sourceType], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if (!is_string($payload)) {
+        return $code;
+    }
+    $proc = @proc_open(
+        ['/usr/local/bin/node22', __DIR__ . '/ast/ast_worker.cjs'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes
+    );
+    if (!is_resource($proc)) {
+        $disabled = true;
+        return $code;
+    }
+    fwrite($pipes[0], $payload);
+    fclose($pipes[0]);
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $exit = proc_close($proc);
+    if ($exit !== 0 || !is_string($out) || $out === '') {
+        return $code;
+    }
+    if (!is_dir($cacheDir)) {
+        @mkdir($cacheDir, 0700, true);
+    }
+    @file_put_contents($cacheFile, $out);
+    return $out;
+}
+
+function qy_webvpn_bootstrap(string $base): string
+{
+    $parts = parse_url($base);
+    $scheme = strtolower((string)($parts['scheme'] ?? 'https'));
+    $host = strtolower((string)($parts['host'] ?? ''));
+    $reqHost = strtolower((string)preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? QY_BASE_HOST)));
+    $reqUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+    $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
+    $convert = <<<'JS'
+const __qyA='abcdefghijklmnopqrstuvwxyz234567';
+function __qyEnc(s){var out='',buf=0,bits=0;for(var i=0;i<s.length;i++){buf=(buf<<8)|s.charCodeAt(i);bits+=8;while(bits>=5){bits-=5;out+=__qyA[(buf>>bits)&31];}buf&=(1<<bits)-1;}if(bits>0)out+=__qyA[(buf<<(5-bits))&31];return out;}
+function __qyDec(s){var out='',buf=0,bits=0;for(var i=0;i<s.length;i++){var v=__qyA.indexOf(s[i]);if(v<0)return '';buf=(buf<<5)|v;bits+=5;if(bits>=8){bits-=8;out+=String.fromCharCode((buf>>bits)&255);buf&=(1<<bits)-1;}}return out;}
+globalThis.encodeHost=function(host){var useHttps=!(window.webvpn&&window.webvpn.protocol==='http:');return __qyEnc((useHttps?'s':'h')+'|'+String(host).toLowerCase());};
+globalThis.decodeHost=function(sub){var d=__qyDec(String(sub).toLowerCase());var i=d.indexOf('|');return i>=0?d.slice(i+1):d;};
+JS;
+    $interceptPath = __DIR__ . '/qy_full_intercept.js';
+    $intercept = is_file($interceptPath) ? (string)file_get_contents($interceptPath) : '';
+    $template = <<<'JS'
+(function(){
+  var wp = self.webvpn = {
+    siteUrl: __QY_SITE__,
+    protocol: __QY_PROTOCOL__,
+    sourceUrl: __QY_SOURCE__,
+    pageUrl: __QY_PAGE__,
+    hostname: __QY_HOST__,
+    httpVpnDomain: __QY_DOMAIN__,
+    httpsVpnDomain: __QY_DOMAIN__,
+    base: '',
+    debugLog: false,
+    disableJump: false,
+    confirmJump: false,
+    isMainSession: false,
+    shareId: '',
+    astRewrite: true
+  };
+  var convertDomainsCode = __QY_CONVERT__;
+  wp.convertDomainsCode = convertDomainsCode;
+  try { new Function(convertDomainsCode)(); } catch(e) {}
+  wp.intercept_code = __QY_INTERCEPT__;
+})();
+JS;
+    return str_replace(
+        ['__QY_SITE__', '__QY_PROTOCOL__', '__QY_SOURCE__', '__QY_PAGE__', '__QY_HOST__', '__QY_DOMAIN__', '__QY_CONVERT__', '__QY_INTERCEPT__'],
+        [
+            json_encode('https://' . QY_BASE_HOST, $flags),
+            json_encode($scheme . ':', $flags),
+            json_encode($base, $flags),
+            json_encode('https://' . $reqHost . $reqUri, $flags),
+            json_encode($host, $flags),
+            json_encode('.' . QY_BASE_HOST, $flags),
+            json_encode($convert, $flags),
+            json_encode($intercept, $flags),
+        ],
+        $template
+    );
+}
+
 function qy_rewrite_html(string $html, string $base): string
 {
     if (!class_exists('DOMDocument')) {
@@ -836,7 +948,17 @@ function qy_rewrite_html(string $html, string $base): string
         }
 
         if ($tag === 'script' && !$element->hasAttribute('src')) {
-            $element->nodeValue = qy_rewrite_js((string)$element->nodeValue, $useBase);
+            $scriptType = strtolower(trim($element->getAttribute('type')));
+            $jsLike = $scriptType === ''
+                || $scriptType === 'module'
+                || strpos($scriptType, 'javascript') !== false
+                || $scriptType === 'application/ecmascript'
+                || $scriptType === 'text/ecmascript';
+            if ($jsLike) {
+                $scriptCode = qy_rewrite_js((string)$element->nodeValue, $useBase);
+                $sourceType = ($scriptType === 'module' || preg_match('~^\s*(?:import\b|export\b)~m', $scriptCode)) ? 'module' : 'script';
+                $element->nodeValue = qy_ast_rewrite($scriptCode, $sourceType);
+            }
         }
 
         if ($tag === 'meta') {
@@ -940,9 +1062,17 @@ function qy_rewrite_html(string $html, string $base): string
         $charsetMeta->setAttribute('charset', 'utf-8');
         $head->insertBefore($charsetMeta, $head->firstChild);
 
+        $bootstrap = $doc->createElement('script');
+        $bootstrap->appendChild($doc->createTextNode(qy_webvpn_bootstrap($useBase)));
+        $head->insertBefore($bootstrap, $charsetMeta->nextSibling);
+
         $script = $doc->createElement('script');
         $script->appendChild($doc->createTextNode(qy_js_hook($useBase)));
-        $head->insertBefore($script, $charsetMeta->nextSibling);
+        $head->insertBefore($script, $bootstrap->nextSibling);
+
+        $interceptEval = $doc->createElement('script');
+        $interceptEval->appendChild($doc->createTextNode('try { eval(self.webvpn.intercept_code || ""); } catch (e) {}'));
+        $head->insertBefore($interceptEval, $script->nextSibling);
 
         $robots = $doc->createElement('meta');
         $robots->setAttribute('name', 'robots');

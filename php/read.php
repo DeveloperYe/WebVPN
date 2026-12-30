@@ -9,7 +9,8 @@ if ($method === 'OPTIONS') {
         exit;
     }
     header('Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS');
-    header('Access-Control-Allow-Headers: Range, X-Qy-Range, Content-Type');
+    $requestedHeaders = preg_replace('/[^A-Za-z0-9,\- ]/', '', (string)($_SERVER['HTTP_ACCESS_CONTROL_REQUEST_HEADERS'] ?? ''));
+    header('Access-Control-Allow-Headers: ' . ($requestedHeaders !== '' ? $requestedHeaders : 'Range, X-Qy-Range, Content-Type'));
     header('Access-Control-Max-Age: 600');
     http_response_code(204);
     exit;
@@ -36,6 +37,18 @@ if ($isSubdomain) {
     $subPath = strtok($requestUri, '?');
     if ($subPath === '/.qy_worker') {
         qy_worker_page();
+        exit;
+    }
+    if ($subPath === '/public/rewrite.wasm') {
+        $wasmFile = __DIR__ . '/qy_rewrite.wasm';
+        if (is_file($wasmFile)) {
+            header('Content-Type: application/wasm');
+            header('Content-Length: ' . filesize($wasmFile));
+            header('Cache-Control: private, max-age=3600');
+            readfile($wasmFile);
+            exit;
+        }
+        http_response_code(404);
         exit;
     }
     if ($subPath === '/.qy_ws_sse' || $subPath === '/.qy_ws_send') {
@@ -185,7 +198,10 @@ if ($mime === 'text/css') {
 }
 
 if (in_array($mime, ['application/javascript', 'text/javascript', 'application/x-javascript'], true)) {
+    $body = qy_body_to_utf8($body, $contentType);
     $body = qy_rewrite_js($body, $effective);
+    $sourceType = preg_match('~^\s*(?:import\b|export\b)~m', $body) ? 'module' : 'script';
+    $body = qy_ast_rewrite($body, $sourceType);
 }
 
 $safeType = str_replace(["\r", "\n"], '', $contentType);

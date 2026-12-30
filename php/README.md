@@ -2,8 +2,9 @@
 
 This directory is an experimental PHP implementation inspired by the upstream
 WebVPN design (encode the target origin in a subdomain, keep path/query intact).
-It is not feature-parity with the Node/Rust upstream; in particular it is a
-HTTP(S) reverse proxy and does not implement WebSocket or full AST rewriting.
+It includes WebSocket (SSE+POST bridge) and AST-rewritten inline/external
+JavaScript, but is not guaranteed to be feature-parity with the Node/Rust
+upstream.
 
 The original project is `Stardust1001/WebVPN` (MIT). This fork keeps the
 upstream licence and copyright notices.
@@ -95,6 +96,22 @@ rejected `proxy_pass`/`include` in the panel's rewrite field, so this is an
 HTTP-fallback bridge. Worker-scope WebSockets are not covered unless a Worker
 uses the same polyfill.
 
+## AST rewrite (acorn + upstream intercept.js)
+
+- `qy_rewrite_html` injects a `self.webvpn` bootstrap (domain encoder plus
+  page/source URLs) into each HTML page, then evaluates the upstream
+  `public/intercept.js` source (`qy_full_intercept.js` on the main site) after
+  the local hook. This installs `__window__`, `__location__`, `__self__` etc.
+- Inline scripts and external JavaScript responses go through
+  `qy_ast_rewrite()` in `core.php`. It calls
+  `/usr/local/bin/node22 ast/ast_worker.cjs` (acorn 8.18 + magic-string 0.30)
+  with `sourceType` = module/script and caches results under `QY_DATA_DIR/ast`.
+  The helper is upstream's `astRewriteInJs` extracted verbatim.
+- `/public/rewrite.wasm` on token subdomains is served from `qy_rewrite.wasm`;
+  upstream intercept then provides `window.__rewrite_js__` for `eval`/`Function`.
+- `astRewrite` is set to true in the bootstrap so the upstream runtime uses its
+  AST path.
+
 ## Requirements
 
 - PHP 8.1+ with curl, dom, mbstring, openssl, session (tested on PHP 8.2.4).
@@ -146,9 +163,9 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 
 - Native 101 WebSocket is still unavailable (the Nginx panel rejects
   proxy_pass/include); page `window.WebSocket` works through the SSE+POST bridge.
-- No full AST/scope rewriting. Dynamic JS usage of absolute URLs may still
-  escape the proxy; the hook covers links, fetch/XHR, window.open, Worker,
-  EventSource, sendBeacon and serviceWorker.register.
+- Dynamic JS from uncommon API surfaces may still escape the proxy; the hook
+  covers links, fetch/XHR, window.open, Worker, EventSource, sendBeacon and
+  serviceWorker.register.
 - Some sites block the datacenter IP (Google search CAPTCHA, Wikimedia 429).
 - Host token label must be <= 63 chars (origin hostname roughly <= 38 bytes).
 - No caching; no upstream plugins/media downloader.
@@ -183,3 +200,9 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   server greeting, echoed `hello-qy` text and binary `[1,2,255,0,65]`, and
   delivered `close:1000` (wasClean). In Chrome the polyfill returned
   `QyWebSocket`, received greeting + `hello-js`, and saw readyState 3 after close.
+- AST integration on the Google page: 9 inline scripts contain
+  `(this === self ? __self__ : this)`, 8 contain `__window__`;
+  `__rewrite_js__('this; location.host')` returns
+  `(this === globalThis ? __self__ : this); __location__.host`, and
+  `new Function('return typeof __window__')()` returns `object`. Clicking the
+  Google 图片 link still navigates correctly after the change.
