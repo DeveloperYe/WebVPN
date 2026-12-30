@@ -18,7 +18,9 @@ if ($method === 'POST' && ($_POST['do'] ?? '') === 'login') {
             $_SESSION['qy_ok'] = true;
             $_SESSION['qy_ua'] = qy_ua_hash();
             $_SESSION['qy_exp'] = time() + QY_SESSION_DAYS * 86400;
-            header('Location: /', true, 303);
+            $next = (string)($_SESSION['qy_next'] ?? '');
+            unset($_SESSION['qy_next']);
+            header('Location: ' . ($next !== '' ? $next : '/'), true, 303);
             exit;
         }
         $tries[] = time();
@@ -32,6 +34,33 @@ if ($method === 'POST' && ($_POST['do'] ?? '') === 'login') {
 $logged = qy_logged_in();
 if ($logged) {
     qy_touch_session();
+}
+
+$directRaw = '';
+if ($method === 'GET' || $method === 'HEAD') {
+    if (isset($_GET['url']) || isset($_GET['u'])) {
+        $candidate = $_GET['url'] ?? $_GET['u'];
+        if (is_string($candidate)) {
+            $directRaw = trim($candidate);
+        }
+    } else {
+        $queryString = (string)($_SERVER['QUERY_STRING'] ?? '');
+        if (preg_match('~^(?:https?://|www\.)~i', $queryString)) {
+            // Also accept https://page.yhl.kdns.fr/?https://example.com
+            $directRaw = $queryString;
+        }
+    }
+}
+if ($directRaw !== '') {
+    $dest = qy_direct_redirect_target($directRaw);
+    if ($dest === null) {
+        qy_fail(400, '这个地址无法打开。');
+    }
+    if ($logged) {
+        header('Location: ' . $dest, true, 303);
+        exit;
+    }
+    $_SESSION['qy_next'] = $dest;
 }
 
 if ($logged && $method === 'GET' && isset($_GET['q'])) {

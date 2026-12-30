@@ -866,6 +866,39 @@ function qy_search_target(string $query): string
     return 'https://search.yahoo.com/search?p=' . rawurlencode($query);
 }
 
+function qy_direct_redirect_target(string $raw): ?string
+{
+    $raw = trim($raw);
+    if ($raw === '' || strlen($raw) > 4096) {
+        return null;
+    }
+
+    if (preg_match('~^(https?):/*(.*)$~i', $raw, $m)) {
+        // Accept both full URLs and the slash-collapsed "https:/host/path" form
+        // that nginx may produce while normalising // in a request path.
+        $raw = strtolower($m[1]) . '://' . ltrim($m[2], '/');
+    } elseif (str_starts_with($raw, '//')) {
+        $raw = 'https:' . $raw;
+    } elseif (!preg_match('~^[A-Za-z][A-Za-z0-9+.-]*://~', $raw)) {
+        if (preg_match('/\s/', $raw) || strpos($raw, '.') === false) {
+            return null;
+        }
+        $raw = 'https://' . $raw;
+    }
+
+    $valid = qy_validate_target($raw);
+    if ($valid === null) {
+        return null;
+    }
+    $url = (string)$valid['url'];
+    $dest = qy_subdomain_url($url);
+    if ($dest === $url) {
+        // Token did not fit in a DNS label (or was already on our own host).
+        $dest = '/read.php?_p=' . qy_b64u_enc($url);
+    }
+    return $dest;
+}
+
 function qy_css(): string
 {
     return <<<'CSS'

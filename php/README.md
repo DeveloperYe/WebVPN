@@ -32,6 +32,22 @@ upstream licence and copyright notices.
 - The old `read.php?_p=<base64url>` mode is kept for backward compatibility and
   for the main portal; links inside fetched pages now use the subdomain form.
 
+## Direct links
+
+You can append the original URL after the portal, or use `?url=`:
+
+```
+https://page.yhl.kdns.fr/https://www.google.com/search?q=hello
+https://page.yhl.kdns.fr/?url=https%3A%2F%2Fwww.google.com%2F
+https://page.yhl.kdns.fr/?https://www.google.com/
+https://page.yhl.kdns.fr/go.php?url=https://www.google.com/
+```
+
+After login these redirect (`302/303`) to the encoded subdomain URL. The path
+form is handled by `go.php` (the main-host nginx rule) and `index.php` handles
+`?url=`, `?u=` and the raw query form. If not logged in, the destination is
+kept in the session and the browser continues there after login.
+
 ## Requirements
 
 - PHP 8.1+ with curl, dom, mbstring, openssl, session (tested on PHP 8.2.4).
@@ -53,8 +69,8 @@ upstream licence and copyright notices.
 1. Copy `config.example.php` to `config.php`.
 2. Put the hash from `php tools/hash-password.php 'your-password'` into the
    `password` field. Set `base_host` to your portal host.
-3. Upload `core.php`, `read.php`, `index.php`, `logout.php`, `robots.txt` and
-   `config.php` to the site root.
+3. Upload `core.php`, `read.php`, `index.php`, `go.php`, `logout.php`,
+   `robots.txt` and `config.php` to the site root.
 4. Apply `rewrite.conf` in the panel (or insert it in the server block).
 5. Log in at `https://BASE_HOST/`, then open links; subdomain URLs are generated
    by the portal.
