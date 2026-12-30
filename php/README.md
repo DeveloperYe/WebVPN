@@ -89,7 +89,10 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   and pinned for the cURL request.
 - HTML/CSS is rewritten server-side; HTML meta CSP is removed; integrity/ping
   attributes are stripped.
-- 8 MiB response cap, 30 s request timeout.
+- 8 MiB cap for HTML/CSS/JS responses that need rewriting. Non-transformable
+  responses (images, archives, octet-stream, JSON, etc.) are streamed straight
+  through, preserving Content-Length / Content-Disposition; a 30 s low-speed
+  guard replaces the old fixed total timeout.
 - Chinese decoding is handled with mbstring; response charset is normalised.
 
 ## Limitations
@@ -111,3 +114,6 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 - SSRF tokens for 127.0.0.1, 169.254.169.254, 10.0.0.1, server IP -> 400.
 - Unauthenticated subdomain -> 302 to `https://BASE_HOST/`.
 - Logout clears `.BASE_HOST` cookie; subsequent subdomain -> 302.
+- GitHub Ghidra release zip (569,712,708 bytes) now starts streaming as 200
+  `application/octet-stream` with `Content-Disposition: attachment` instead of
+  returning the old 413 cap error.

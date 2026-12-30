@@ -47,8 +47,12 @@ if ($target === null) {
 
 qy_touch_session();
 session_write_close();
+@set_time_limit(0);
 
 $result = qy_fetch($target, $method);
+if (!empty($result['streamed'])) {
+    exit;
+}
 if ($result['error'] !== null) {
     qy_fail((int)$result['status'], (string)$result['error']);
 }
@@ -154,6 +158,8 @@ function qy_fetch(array $target, string $method): array
     $responseHeaders = [];
     $body = '';
     $tooBig = false;
+    $streamed = false;
+    $streamDecided = false;
 
     $ch = curl_init($target['url']);
     if ($ch === false) {
@@ -195,7 +201,23 @@ function qy_fetch(array $target, string $method): array
 
     $options = [
         CURLOPT_RETURNTRANSFER => false,
-        CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$body, &$tooBig): int {
+        CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$body, &$tooBig, &$streamed, &$streamDecided, &$responseHeaders, $method): int {
+            if (!$streamDecided) {
+                $streamDecided = true;
+                $metaNow = qy_headers_meta($responseHeaders);
+                if (qy_should_stream_meta($metaNow, $method)) {
+                    qy_stream_send_headers($metaNow);
+                    $streamed = true;
+                }
+            }
+            if ($streamed) {
+                echo $chunk;
+                if (connection_aborted()) {
+                    return 0;
+                }
+                @flush();
+                return strlen($chunk);
+            }
             if (strlen($body) + strlen($chunk) > QY_MAX_BODY) {
                 $tooBig = true;
                 return 0;
@@ -207,7 +229,9 @@ function qy_fetch(array $target, string $method): array
             $responseHeaders[] = rtrim($line, "\r\n");
             return strlen($line);
         },
-        CURLOPT_TIMEOUT => 30,
+        CURLOPT_TIMEOUT => 0,
+        CURLOPT_LOW_SPEED_LIMIT => 256,
+        CURLOPT_LOW_SPEED_TIME => 30,
         CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_SSL_VERIFYPEER => true,
@@ -235,6 +259,15 @@ function qy_fetch(array $target, string $method): array
     $info = curl_getinfo($ch);
     curl_close($ch);
 
+    $code = (int)($info['http_code'] ?? 0);
+    $meta = qy_headers_meta($responseHeaders);
+    if ($streamed) {
+        if ($meta['set_cookies']) {
+            qy_cookie_update($meta['set_cookies'], $target);
+        }
+        return ['streamed' => true, 'error' => null, 'redirect' => null, 'code' => $code];
+    }
+
     if ($tooBig || $errno === 23) {
         return ['error' => '页面内容太大，暂时打不开。', 'status' => 413];
     }
@@ -245,28 +278,9 @@ function qy_fetch(array $target, string $method): array
         return ['error' => '页面暂时无法访问。', 'status' => 502];
     }
 
-    $code = (int)($info['http_code'] ?? 0);
-    $contentType = '';
-    $location = '';
-    $setCookies = [];
-    foreach ($responseHeaders as $line) {
-        if ($line === '') {
-            continue;
-        }
-        $colon = strpos($line, ':');
-        if ($colon === false) {
-            continue;
-        }
-        $name = strtolower(trim(substr($line, 0, $colon)));
-        $value = trim(substr($line, $colon + 1));
-        if ($name === 'content-type') {
-            $contentType = $value;
-        } elseif ($name === 'location') {
-            $location = $value;
-        } elseif ($name === 'set-cookie') {
-            $setCookies[] = $value;
-        }
-    }
+    $contentType = $meta['content_type'];
+    $location = $meta['location'];
+    $setCookies = $meta['set_cookies'];
     if ($setCookies) {
         qy_cookie_update($setCookies, $target);
     }
@@ -287,6 +301,90 @@ function qy_fetch(array $target, string $method): array
         'error' => null,
         'redirect' => null,
     ];
+}
+
+function qy_headers_meta(array $lines): array
+{
+    $meta = [
+        'code' => 0,
+        'content_type' => '',
+        'location' => '',
+        'set_cookies' => [],
+        'content_length' => null,
+        'content_disposition' => '',
+        'content_encoding' => '',
+    ];
+    foreach ($lines as $line) {
+        if ($line === '') {
+            continue;
+        }
+        if (preg_match('~^HTTP/\S+\s+(\d{3})\b~i', $line, $m)) {
+            $meta['code'] = (int)$m[1];
+            continue;
+        }
+        $colon = strpos($line, ':');
+        if ($colon === false) {
+            continue;
+        }
+        $name = strtolower(trim(substr($line, 0, $colon)));
+        $value = trim(substr($line, $colon + 1));
+        if ($name === 'content-type') {
+            $meta['content_type'] = $value;
+        } elseif ($name === 'location') {
+            $meta['location'] = $value;
+        } elseif ($name === 'set-cookie') {
+            $meta['set_cookies'][] = $value;
+        } elseif ($name === 'content-length' && ctype_digit($value)) {
+            $meta['content_length'] = (int)$value;
+        } elseif ($name === 'content-disposition') {
+            $meta['content_disposition'] = $value;
+        } elseif ($name === 'content-encoding') {
+            $meta['content_encoding'] = $value;
+        }
+    }
+    return $meta;
+}
+
+function qy_should_stream_meta(array $meta, string $method): bool
+{
+    if ($method === 'HEAD') {
+        return false;
+    }
+    $code = (int)($meta['code'] ?? 0);
+    if ($code < 200 || $code >= 300) {
+        return false;
+    }
+    $mime = strtolower(trim(explode(';', (string)$meta['content_type'])[0] ?? ''));
+    if (in_array($mime, ['text/html', 'application/xhtml+xml', 'text/css'], true)) {
+        return false;
+    }
+    if (str_contains($mime, 'javascript')) {
+        return false;
+    }
+    return true;
+}
+
+function qy_stream_send_headers(array $meta): void
+{
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    http_response_code((int)$meta['code'] ?: 200);
+    $safeType = str_replace(["\r", "\n"], '', (string)($meta['content_type'] ?? ''));
+    if ($safeType === '') {
+        $safeType = 'application/octet-stream';
+    }
+    header('Content-Type: ' . $safeType);
+    $encoding = strtolower(trim((string)($meta['content_encoding'] ?? '')));
+    if ($meta['content_length'] !== null && $encoding === '') {
+        header('Content-Length: ' . (int)$meta['content_length']);
+    }
+    $disposition = str_replace(["\r", "\n"], '', (string)($meta['content_disposition'] ?? ''));
+    if ($disposition !== '') {
+        header('Content-Disposition: ' . $disposition);
+    }
+    header('Cache-Control: private, no-store');
+    header('X-Accel-Buffering: no');
 }
 
 function qy_cookie_file(): string
