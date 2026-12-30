@@ -58,9 +58,17 @@ Direct links whose URL path ends in `.zip`, `.7z`, `.rar`, `.tar`, `.gz`,
 - The server forwards a single Range request (`X-Qy-Range` or standard Range),
   follows redirects internally, returns 206 with `Content-Range`, and adds CORS
   headers/OPTIONS handling for origins under `BASE_HOST`.
-- Each worker uses a separate origin label (`<token>-0`, `<token>-1`, ...) to
-  try to get separate connections. Chrome may still coalesce HTTP/2 connections
-  for wildcard-cert domains on the same IP, so the speedup is not guaranteed.
+- Each worker is a hidden iframe at `https://<token>-<n>.<base>/.qy_worker`
+  (served by `read.php` before any target fetch). The iframe is a separate
+  frame site/top-level network context, so Chrome does not coalesce its HTTP/2
+  connection with the parent. Parent and worker talk by `postMessage`
+  (`fetch-range` → `fetch-result` with the ArrayBuffer transferred).
+- This fixed the 40 KiB/s single-connection ceiling observed with parent-page
+  fetches: 4 iframe workers reached ~181 KiB/s on one test, versus 30–52 KiB/s
+  for four fetches from the top-level page. It also avoids cross-origin CORS
+  on the range stream (the iframe fetches its own origin).
+- Chunk size auto-shrinks for small files so concurrency is exercised in both
+  small and large downloads (cap 4 MiB per range request).
 - The page also has a "直接单连接下载" link to the same URL without the marker.
 
 SSE (`text/event-stream`) is also streamed directly because it is not a
@@ -145,3 +153,8 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   (128 KiB per worker, variant subdomains, all 206): 4 workers mean ~42 KiB/s,
   8 workers mean ~72 KiB/s (~1.7x; medians 43 vs 61 KiB/s). Variance was high
   (8 workers 51-114 KiB/s); 8 was consistently faster but not linear.
+- Iframe-worker end-to-end flow with a mock `showSaveFilePicker` and the 851 KiB
+  jq release asset: 8 workers 11.78 s (27 ranges), 4 workers 14.68 s (16 ranges);
+  ranges covered 0..871767 with 0 gaps/0 overlap, truncate/close called, first
+  bytes matched Mach-O magic. 4 iframe workers measured ~181 KiB/s in one
+  128 KiB/worker test, versus 30–52 KiB/s from direct parent fetch.

@@ -33,6 +33,10 @@ if ($isSubdomain) {
     if ($requestUri === '' || $requestUri[0] !== '/') {
         qy_fail(400, '链接无效。');
     }
+    if (strtok($requestUri, '?') === '/.qy_worker') {
+        qy_worker_page();
+        exit;
+    }
     $decoded = $origin['scheme'] . '://' . $origin['host'] . $requestUri;
 } else {
     $encoded = (string)($_GET['_p'] ?? '');
@@ -501,10 +505,50 @@ function qy_downloader_page(string $targetHost): void
   var hostParts = location.hostname.split('.');
   var tokenLabel = hostParts.shift() || '';
   var baseSuffix = hostParts.join('.');
-  function rangeUrl(idx) {
-    var u = new URL(clean.href);
-    u.hostname = tokenLabel + '-' + idx + '.' + baseSuffix;
-    return u.href;
+  var frameSeq = 0;
+  var pendingFrames = new Map();
+  window.addEventListener('message', function(e){
+    var d = e.data || {};
+    if (d.qy !== 'fetch-result') return;
+    var p = pendingFrames.get(d.id);
+    if (!p) return;
+    pendingFrames.delete(d.id);
+    if (d.ok) p.resolve(d);
+    else p.reject(new Error(d.error || 'worker error'));
+  });
+  function makeWorkerFrame(idx) {
+    return new Promise(function(resolve, reject){
+      var f = document.createElement('iframe');
+      f.style.display = 'none';
+      f.src = 'https://' + tokenLabel + '-' + idx + '.' + baseSuffix + '/.qy_worker';
+      var timer = setTimeout(function(){
+        window.removeEventListener('message', onReady);
+        reject(new Error('worker iframe timeout'));
+      }, 15000);
+      function onReady(e) {
+        if (e.source === f.contentWindow && e.data && e.data.qy === 'worker-ready') {
+          clearTimeout(timer);
+          window.removeEventListener('message', onReady);
+          resolve(f);
+        }
+      }
+      window.addEventListener('message', onReady);
+      document.body.appendChild(f);
+    });
+  }
+  function askFrame(frame, payload, timeoutMs) {
+    return new Promise(function(resolve, reject){
+      var id = 'q' + (++frameSeq);
+      var timer = setTimeout(function(){
+        pendingFrames.delete(id);
+        reject(new Error('分段请求超时'));
+      }, timeoutMs);
+      pendingFrames.set(id, {
+        resolve: function(v){ clearTimeout(timer); resolve(v); },
+        reject: function(e){ clearTimeout(timer); reject(e); }
+      });
+      frame.contentWindow.postMessage(Object.assign({qy: 'fetch-range', id: id}, payload), '*');
+    });
   }
 
   function fmt(n) {
@@ -554,13 +598,13 @@ function qy_downloader_page(string $targetHost): void
     }
     startBtn.disabled = true;
     var writable = null;
-    var aborter = new AbortController();
+    var frames = [];
     try {
       setStat('正在确认文件大小…');
       var total = await getMeta();
       if (!Number.isFinite(total) || total <= 0) throw new Error('文件大小无效');
       var n = parseInt(workersSel.value, 10) || 4;
-      var chunkSize = 4 * 1024 * 1024;
+      var chunkSize = Math.min(4 * 1024 * 1024, Math.max(32768, Math.ceil(total / (n * 4))));
       var next = 0, got = 0, t0 = performance.now(), lastPaint = 0;
       writable = await handle.createWritable();
       bar.max = total;
@@ -576,37 +620,27 @@ function qy_downloader_page(string $targetHost): void
         var eta = speed > 0 ? (total - got) / speed : Infinity;
         setStat(fmt(got) + ' / ' + fmt(total) + ' · ' + pct + '% · ' + fmt(speed) + '/s · 剩余 ' + (isFinite(eta) ? Math.ceil(eta) + ' 秒' : '…'));
       }
+      setStat('正在启动 ' + n + ' 个并发通道…');
+      frames = await Promise.all(Array.from({length: n}, function(_, i) { return makeWorkerFrame(i); }));
+
       async function worker(idx) {
         while (true) {
           var s = next; next += chunkSize;
           if (s >= total) return;
           var e = Math.min(total - 1, s + chunkSize - 1);
-          var res = await fetch(rangeUrl(idx), {
-            headers: {'X-Qy-Range': 'bytes=' + s + '-' + e},
-            credentials: 'include',
-            cache: 'no-store',
-            signal: aborter.signal
-          });
-          if (res.status !== 206) {
-            try { if (res.body) res.body.cancel(); } catch (x) {}
-            throw new Error('HTTP ' + res.status + '（Range ' + s + '-' + e + '）');
-          }
-          var cr = res.headers.get('Content-Range') || '';
+          var d = await askFrame(frames[idx], {
+            url: clean.pathname + clean.search, start: s, end: e
+          }, 300000);
+          if (d.status !== 206) throw new Error('HTTP ' + d.status + '（Range ' + s + '-' + e + '）');
+          var cr = d.contentRange || '';
           if (cr !== 'bytes ' + s + '-' + e + '/' + total) {
             throw new Error('Content-Range 不对: ' + cr);
           }
-          var reader = res.body.getReader();
-          var buf = new Uint8Array(e - s + 1), off = 0;
-          while (true) {
-            var r = await reader.read();
-            if (r.done) break;
-            if (off + r.value.length > buf.length) throw new Error('服务端返回的数据超过请求范围');
-            buf.set(r.value, off);
-            off += r.value.length;
-            got += r.value.length;
-            paint(false);
-          }
-          if (off !== buf.length) throw new Error('数据不完整: ' + off + '/' + buf.length);
+          if (!(d.buf instanceof ArrayBuffer)) throw new Error('worker 未返回数据');
+          var buf = new Uint8Array(d.buf);
+          if (buf.length !== e - s + 1) throw new Error('数据不完整: ' + buf.length + '/' + (e - s + 1));
+          got += buf.length;
+          paint(false);
           await writable.write({type: 'write', data: buf, position: s});
         }
       }
@@ -615,11 +649,14 @@ function qy_downloader_page(string $targetHost): void
       await writable.truncate(total);
       await writable.close();
       writable = null;
+      frames.forEach(function(f) { f.remove(); });
+      frames = [];
       got = total;
       paint(true);
       setStat('完成：' + fmt(got) + ' 已保存到本地文件。');
     } catch (err) {
-      try { aborter.abort(); } catch (e) {}
+      try { frames.forEach(function(f) { f.remove(); }); frames = []; } catch (e) {}
+      try { pendingFrames.clear(); } catch (e) {}
       try { if (writable) await writable.abort(); } catch (e) {}
       startBtn.disabled = false;
       setStat('失败：' + ((err && err.message) || err));
@@ -629,6 +666,39 @@ function qy_downloader_page(string $targetHost): void
 </script>
     <?php
     qy_page_bottom();
+    exit;
+}
+
+function qy_worker_page(): void
+{
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    echo <<<'HTML'
+<!doctype html><html><head><meta charset="utf-8"><title>qy worker</title></head><body><script>
+(function(){
+  window.addEventListener('message', function(e){
+    var d = e.data || {};
+    if (d.qy !== 'fetch-range') return;
+    fetch(d.url, {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {'X-Qy-Range': 'bytes=' + d.start + '-' + d.end}
+    }).then(async function(res){
+      if (res.status !== 206) throw new Error('HTTP ' + res.status);
+      var buf = await res.arrayBuffer();
+      parent.postMessage({
+        qy: 'fetch-result', id: d.id, ok: true, status: res.status,
+        contentRange: res.headers.get('Content-Range') || '', buf: buf
+      }, '*', [buf]);
+    }).catch(function(err){
+      parent.postMessage({qy: 'fetch-result', id: d.id, ok: false,
+        error: String((err && err.message) || err)}, '*');
+    });
+  });
+  parent.postMessage({qy: 'worker-ready'}, '*');
+})();
+</script></body></html>
+HTML;
     exit;
 }
 
