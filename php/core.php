@@ -594,6 +594,15 @@ function qy_js_hook(string $base): string
         return osb(u, d);
       };
     }
+    if (navigator.serviceWorker && navigator.serviceWorker.register) {
+      try {
+        var osr = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+        navigator.serviceWorker.register = function(u, o){
+          try { if (typeof u === 'string') u = toP(u); } catch(e) {}
+          return osr(u, o);
+        };
+      } catch(e) {}
+    }
   } catch(e) {}
 })();
 JS;

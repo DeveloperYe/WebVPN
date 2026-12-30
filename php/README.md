@@ -73,7 +73,8 @@ Direct links whose URL path ends in `.zip`, `.7z`, `.rar`, `.tar`, `.gz`,
 
 SSE (`text/event-stream`) is also streamed directly because it is not a
 transformable MIME type. The in-page hook now also wraps `Worker`, `EventSource`
-and `navigator.sendBeacon` URLs; `ServiceWorker` registration is not rewritten.
+and `navigator.sendBeacon` URLs, and maps `ServiceWorkerContainer.register()`
+URLs through `toP`. No custom service-worker interception is installed.
 
 ## Requirements
 
@@ -125,9 +126,9 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 ## Limitations
 
 - No WebSocket support (PHP-FPM cannot carry an upgraded bidirectional stream).
-- No Service Worker-specific rewriting and no full AST/scope rewriting. Dynamic
-  JS usage of absolute URLs may still escape the proxy; the hook covers links,
-  fetch/XHR, window.open, Worker, EventSource and sendBeacon.
+- No full AST/scope rewriting. Dynamic JS usage of absolute URLs may still
+  escape the proxy; the hook covers links, fetch/XHR, window.open, Worker,
+  EventSource, sendBeacon and serviceWorker.register.
 - Some sites block the datacenter IP (Google search CAPTCHA, Wikimedia 429).
 - Host token label must be <= 63 chars (origin hostname roughly <= 38 bytes).
 - No caching; no upstream plugins/media downloader.
