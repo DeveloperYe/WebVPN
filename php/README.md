@@ -72,6 +72,29 @@ Direct links whose URL path ends in `.zip`, `.7z`, `.rar`, `.tar`, `.gz`,
   small and large downloads (cap 4 MiB per range request).
 - The page also has a "直接单连接下载" link to the same URL without the marker.
 
+## Parallel page loading
+
+For HTML navigation responses (`Sec-Fetch-Mode: navigate`) of at least 192 KiB,
+the server stores the already-rewritten HTML under `QY_DATA_DIR/pages/` and
+returns a small loader page instead of the whole document.
+
+- The loader starts 8 hidden iframe workers on `<token>-0..7.<base>/.qy_worker`
+  and fetches `/.qy_page_raw?id=...&start=...&end=...` in Range chunks (206,
+  `Content-Range` checked) over those separate connections.
+- After reassembling the HTML it parses it with `DOMParser` and prefetches up to
+  24 static external scripts and stylesheet links (same proxy host family,
+  non-module scripts only) with a new `fetch-url` worker message. Their
+  `src`/`href` are replaced by same-origin Blob URLs before `document.write`.
+  Dynamic resources and module scripts continue to load normally.
+- If a worker path fails, the loader falls back to one full GET of
+  `/.qy_page_raw?id=...` and then writes the document.
+- `/.qy_page_raw` is login-protected, uses random 128-bit ids, supports Range
+  206/`Content-Range`, and cached page files older than 10 minutes are cleaned
+  opportunistically. `/.qy_worker` now also handles `fetch-url` (whole resource
+  response) in addition to `fetch-range`.
+- `Sec-Fetch-Mode: navigate` is required, so XHR/fetch HTML responses keep their
+  normal rewritten-HTML behavior.
+
 SSE (`text/event-stream`) is also streamed directly because it is not a
 transformable MIME type. The in-page hook now also wraps `Worker`, `EventSource`
 and `navigator.sendBeacon` URLs, and maps `ServiceWorkerContainer.register()`
@@ -166,6 +189,9 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
 - Dynamic JS from uncommon API surfaces may still escape the proxy; the hook
   covers links, fetch/XHR, window.open, Worker, EventSource, sendBeacon and
   serviceWorker.register.
+- Parallel page loading is navigation-only and only prefetches static external
+  scripts/styles (max 24, no ES modules); dynamic subresources still use the
+  browser's normal connection.
 - Some sites block the datacenter IP (Google search CAPTCHA, Wikimedia 429).
 - Host token label must be <= 63 chars (origin hostname roughly <= 38 bytes).
 - No caching; no upstream plugins/media downloader.
@@ -206,3 +232,10 @@ random directory in `/tmp` (sessions, cookie store, login throttle).
   `(this === globalThis ? __self__ : this); __location__.host`, and
   `new Function('return typeof __window__')()` returns `object`. Clicking the
   Google 图片 link still navigates correctly after the change.
+- Parallel page loading on the Google page: navigation document 200 (loader),
+  12 `/.qy_page_raw` requests all 206 from 8 variant origins; 4 external
+  script/style fetches (200) were prefetched and the final DOM had 2 `blob:`
+  script srcs and 2 `blob:` stylesheet hrefs. A direct 371,899-byte HTML GET
+  took 12.94 s while the same cached page fetched with 8 parallel Range curls
+  (371,858 bytes) took 3.35 s. The loader path remained functional after the
+  switch; timing varies with the host link.

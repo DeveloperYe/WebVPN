@@ -2,6 +2,9 @@
 declare(strict_types=1);
 require __DIR__ . '/core.php';
 
+const QY_PAGE_PARALLEL_MIN = 196608;
+const QY_PAGE_WORKERS = 8;
+
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 if ($method === 'OPTIONS') {
     if (qy_cors_origin() === null) {
@@ -35,6 +38,10 @@ if ($isSubdomain) {
         qy_fail(400, '链接无效。');
     }
     $subPath = strtok($requestUri, '?');
+    if ($subPath === '/.qy_page_raw') {
+        qy_page_raw();
+        exit;
+    }
     if ($subPath === '/.qy_worker') {
         qy_worker_page();
         exit;
@@ -174,6 +181,20 @@ function qy_body_to_utf8(string $body, string $contentType): string
 if ($mime === 'text/html' || $mime === 'application/xhtml+xml') {
     $body = qy_body_to_utf8($body, $contentType);
     $out = qy_rewrite_html($body, $effective);
+    if ($code === 200 && $method === 'GET'
+        && strtolower((string)($_SERVER['HTTP_SEC_FETCH_MODE'] ?? '')) === 'navigate'
+        && strlen($out) >= QY_PAGE_PARALLEL_MIN) {
+        $pageId = qy_page_store($out);
+        if ($pageId !== null) {
+            $loader = qy_page_loader_page($pageId, strlen($out), QY_PAGE_WORKERS);
+            http_response_code($code);
+            header('Content-Type: text/html; charset=utf-8');
+            header('Content-Length: ' . strlen($loader));
+            header('Cache-Control: private, no-store');
+            echo $loader;
+            exit;
+        }
+    }
     http_response_code($code);
     header('Content-Type: text/html; charset=utf-8');
     header('Content-Length: ' . strlen($out));
@@ -472,6 +493,288 @@ function qy_stream_send_headers(array $meta): void
     header('X-Accel-Buffering: no');
 }
 
+function qy_page_store(string $html): ?string
+{
+    $dir = QY_DATA_DIR . '/pages';
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        return null;
+    }
+    $id = bin2hex(random_bytes(16));
+    $file = $dir . '/' . $id . '.html';
+    $tmp = $file . '.tmp';
+    if (@file_put_contents($tmp, $html, LOCK_EX) === false) {
+        return null;
+    }
+    if (!@rename($tmp, $file)) {
+        @unlink($tmp);
+        return null;
+    }
+    if (mt_rand(1, 25) === 1) {
+        foreach (glob($dir . '/*.html') ?: [] as $old) {
+            if (time() - (int)@filemtime($old) > 600) {
+                @unlink($old);
+            }
+        }
+    }
+    return $id;
+}
+
+function qy_page_raw(): void
+{
+    $id = (string)($_GET['id'] ?? '');
+    if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+        qy_fail(400, '页面缓存参数无效。');
+    }
+    $file = QY_DATA_DIR . '/pages/' . $id . '.html';
+    if (!is_file($file)) {
+        qy_fail(404, '页面缓存已过期，请刷新重试。');
+    }
+    $size = (int)filesize($file);
+    if ($size <= 0) {
+        qy_fail(404, '页面缓存为空。');
+    }
+    $partial = isset($_GET['start']) || isset($_GET['end']);
+    if ($partial) {
+        $startRaw = (string)($_GET['start'] ?? '');
+        $endRaw = (string)($_GET['end'] ?? '');
+        if (!preg_match('/^\d+$/', $startRaw) || !preg_match('/^\d+$/', $endRaw)) {
+            qy_fail(416, '分段参数无效。');
+        }
+        $start = (int)$startRaw;
+        $end = (int)$endRaw;
+        if ($start < 0 || $start >= $size) {
+            http_response_code(416);
+            header('Content-Range: bytes */' . $size);
+            exit;
+        }
+        $end = min($end, $size - 1);
+        if ($end < $start) {
+            http_response_code(416);
+            header('Content-Range: bytes */' . $size);
+            exit;
+        }
+    } else {
+        $start = 0;
+        $end = $size - 1;
+    }
+    $length = $end - $start + 1;
+    qy_touch_session();
+    session_write_close();
+    http_response_code($partial ? 206 : 200);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Content-Length: ' . $length);
+    header('Accept-Ranges: bytes');
+    header('Cache-Control: private, no-store');
+    if ($partial) {
+        header('Content-Range: bytes ' . $start . '-' . $end . '/' . $size);
+    }
+    if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'HEAD') {
+        $fp = @fopen($file, 'rb');
+        if ($fp) {
+            fseek($fp, $start);
+            echo (string)fread($fp, $length);
+            fclose($fp);
+        }
+    }
+    exit;
+}
+
+function qy_page_loader_page(string $id, int $total, int $workers): string
+{
+    $template = <<<'HTML'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>正在加载…</title>
+<style>
+html,body{margin:0;min-height:100%;background:#f4f7f2;color:#22362a;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+.qy-load{max-width:560px;margin:16vh auto 0;padding:0 24px}
+.qy-kicker{font-size:12px;letter-spacing:.12em;color:#738277;margin:0 0 4px}
+.qy-load h1{font-size:25px;margin:0 0 20px}
+.qy-load progress{width:100%;height:12px;accent-color:#348a59}
+.qy-load p{margin:12px 0 0;color:#5d7164;font-size:14px;font-variant-numeric:tabular-nums}
+</style></head>
+<body><main class="qy-load">
+<p class="qy-kicker">轻页 · 多连接加载</p>
+<h1>正在并发加载页面</h1>
+<progress id="qy-bar" max="__TOTAL__" value="0"></progress>
+<p id="qy-stat">准备连接…</p>
+</main>
+<script>
+(function(){
+  var pageId = __ID__, total = __TOTAL__, workerCount = __WORKERS__;
+  var stat = document.getElementById('qy-stat');
+  var bar = document.getElementById('qy-bar');
+  var frames = [], pending = new Map(), seq = 0;
+  window.addEventListener('message', function(e){
+    var d = e.data || {};
+    if (d.qy !== 'fetch-result') return;
+    var p = pending.get(d.id);
+    if (!p) return;
+    pending.delete(d.id);
+    if (d.ok) p.resolve(d); else p.reject(new Error(d.error || 'worker error'));
+  });
+  function fmt(n) {
+    if (!isFinite(n)) return '?';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(1) + ' MB';
+  }
+  function makeFrame(i) {
+    return new Promise(function(resolve, reject){
+      var f = document.createElement('iframe');
+      f.style.display = 'none';
+      f.tabIndex = -1;
+      f.setAttribute('aria-hidden', 'true');
+      var hp = location.hostname.split('.');
+      var tok = hp.shift() || '';
+      var suffix = hp.join('.');
+      f.src = 'https://' + tok + '-' + i + '.' + suffix + '/.qy_worker';
+      var timer = setTimeout(function(){
+        window.removeEventListener('message', onReady);
+        reject(new Error('worker iframe timeout'));
+      }, 15000);
+      function onReady(e) {
+        if (e.source === f.contentWindow && e.data && e.data.qy === 'worker-ready') {
+          clearTimeout(timer);
+          window.removeEventListener('message', onReady);
+          resolve(f);
+        }
+      }
+      window.addEventListener('message', onReady);
+      document.body.appendChild(f);
+    });
+  }
+  function ask(frame, kind, payload, timeoutMs) {
+    return new Promise(function(resolve, reject){
+      var id = 'q' + (++seq);
+      var timer = setTimeout(function(){
+        pending.delete(id);
+        reject(new Error('分段请求超时'));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: function(v){ clearTimeout(timer); resolve(v); },
+        reject: function(e){ clearTimeout(timer); reject(e); }
+      });
+      frame.contentWindow.postMessage(Object.assign({qy: kind, id: id}, payload), '*');
+    });
+  }
+  function collectResources(doc) {
+    var host = location.hostname;
+    var suffix = host.split('.').slice(1).join('.');
+    var baseEl = doc.querySelector('base[href]');
+    var baseUrl = baseEl ? new URL(baseEl.getAttribute('href'), location.href).href : location.href;
+    var out = [], seen = {};
+    var nodes = doc.querySelectorAll('script[src],link[href]');
+    for (var i = 0; i < nodes.length && out.length < 24; i++) {
+      var n = nodes[i], attr = 'src', raw = '';
+      if (n.tagName === 'SCRIPT') {
+        var t = (n.getAttribute('type') || '').trim().toLowerCase();
+        if (t === 'module' || (t && t !== 'text/javascript' && t !== 'application/javascript' && t !== 'text/ecmascript' && t !== 'application/ecmascript')) continue;
+        raw = n.getAttribute('src');
+      } else {
+        var rel = (' ' + (n.getAttribute('rel') || '').toLowerCase() + ' ').replace(/\s+/g, ' ');
+        if (rel.indexOf(' stylesheet ') < 0) continue;
+        attr = 'href';
+        raw = n.getAttribute('href');
+      }
+      if (!raw) continue;
+      var u, p;
+      try { u = new URL(raw, baseUrl).href; p = new URL(u); } catch (e) { continue; }
+      if (p.protocol !== 'https:' || !(p.hostname === host || p.hostname.endsWith('.' + suffix))) continue;
+      if (seen[u]) continue;
+      seen[u] = 1;
+      out.push({el: n, attr: attr, url: u});
+    }
+    return out;
+  }
+  async function prefetchResources(doc, frames) {
+    var items = collectResources(doc);
+    if (!items.length) return;
+    stat.textContent = '页面已收到，正在并行预取 ' + items.length + ' 个脚本/样式…';
+    var next = 0;
+    async function worker(idx) {
+      while (true) {
+        var i = next++;
+        if (i >= items.length) return;
+        var it = items[i];
+        try {
+          var d = await ask(frames[idx], 'fetch-url', {url: it.url}, 25000);
+          if (d.status !== 200 || !(d.buf instanceof ArrayBuffer)) continue;
+          var blob = new Blob([d.buf], {type: d.contentType || 'application/octet-stream'});
+          it.el.setAttribute(it.attr, URL.createObjectURL(blob));
+        } catch (e) {}
+      }
+    }
+    await Promise.all(frames.map(function(f, i){ return worker(i); }));
+  }
+  function loadFallback(reason) {
+    try { frames.forEach(function(f){ f.remove(); }); frames = []; pending.clear(); } catch(e) {}
+    stat.textContent = '并发加载不可用，改用单连接…' + (reason ? '（' + ((reason && reason.message) || reason) + '）' : '');
+    fetch('/.qy_page_raw?id=' + encodeURIComponent(pageId), {credentials: 'include', cache: 'no-store'})
+      .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+      .then(function(buf){
+        var html = new TextDecoder('utf-8').decode(buf);
+        document.open(); document.write(html); document.close();
+      })
+      .catch(function(e){ stat.textContent = '加载失败：' + ((e && e.message) || e) + '（刷新重试）'; });
+  }
+  async function go() {
+    try {
+      frames = await Promise.all(Array.from({length: workerCount}, function(_, i){ return makeFrame(i); }));
+    } catch (e) { loadFallback(e); return; }
+    var chunk = Math.min(1024 * 1024, Math.max(32768, Math.ceil(total / (workerCount * 4))));
+    var next = 0, got = 0, t0 = performance.now();
+    var data = new Uint8Array(total);
+    function paint() {
+      bar.value = got;
+      var sec = Math.max(0.001, (performance.now() - t0) / 1000);
+      stat.textContent = '已接收 ' + fmt(got) + ' / ' + fmt(total) + ' · ' + fmt(got / sec) + '/s';
+    }
+    async function worker(idx) {
+      while (true) {
+        var s = next; next += chunk;
+        if (s >= total) return;
+        var e = Math.min(total - 1, s + chunk - 1);
+        var d = await ask(frames[idx], 'fetch-range', {
+          url: '/.qy_page_raw?id=' + encodeURIComponent(pageId) + '&start=' + s + '&end=' + e,
+          start: s, end: e
+        }, 120000);
+        if (d.status !== 206) throw new Error('HTTP ' + d.status);
+        if ((d.contentRange || '') !== 'bytes ' + s + '-' + e + '/' + total) {
+          throw new Error('Content-Range 不对: ' + (d.contentRange || ''));
+        }
+        if (!(d.buf instanceof ArrayBuffer)) throw new Error('没有收到页面数据');
+        var u = new Uint8Array(d.buf);
+        if (u.length !== e - s + 1) throw new Error('分段长度不对');
+        data.set(u, s);
+        got += u.length;
+        paint();
+      }
+    }
+    try {
+      await Promise.all(Array.from({length: workerCount}, function(_, i){ return worker(i); }));
+    } catch (e) { loadFallback(e); return; }
+    var html = new TextDecoder('utf-8').decode(data);
+    var parsed = new DOMParser().parseFromString(html, 'text/html');
+    try { await prefetchResources(parsed, frames); } catch (e) {}
+    frames.forEach(function(f){ f.remove(); });
+    frames = []; pending.clear();
+    var out = '<!DOCTYPE html>\n' + parsed.documentElement.outerHTML;
+    document.open(); document.write(out); document.close();
+  }
+  go();
+})();
+</script></body></html>
+HTML;
+    return str_replace(
+        ['__ID__', '__TOTAL__', '__WORKERS__'],
+        [json_encode($id), (string)$total, (string)$workers],
+        $template
+    );
+}
+
 function qy_downloader_page(string $targetHost): void
 {
     header('Content-Type: text/html; charset=utf-8');
@@ -704,6 +1007,19 @@ function qy_worker_page(): void
 (function(){
   window.addEventListener('message', function(e){
     var d = e.data || {};
+    if (d.qy === 'fetch-url') {
+      fetch(d.url, {credentials: 'include', cache: 'no-store'}).then(async function(res){
+        var buf = await res.arrayBuffer();
+        parent.postMessage({
+          qy: 'fetch-result', id: d.id, ok: res.ok, status: res.status,
+          contentType: res.headers.get('content-type') || '', buf: buf
+        }, '*', [buf]);
+      }).catch(function(err){
+        parent.postMessage({qy: 'fetch-result', id: d.id, ok: false,
+          error: String((err && err.message) || err)}, '*');
+      });
+      return;
+    }
     if (d.qy !== 'fetch-range') return;
     fetch(d.url, {
       credentials: 'include',
